@@ -258,7 +258,6 @@ ASSUMPTIONS MADE (please confirm / correct these once you test it):
 """
 
 import json
-import shlex
 import shutil
 import sys
 import threading
@@ -316,13 +315,13 @@ except ImportError as e:
     )
     sys.exit(1)
 
-# ttkthemes gives us the "clam" theme, which (unlike Windows' native "vista"
-# ttk theme) actually honors custom colors -- that's what lets us build a
-# SyQon-style dark theme at all. tksiril.create_tooltip is still used for
-# hover tooltips; tksiril.match_theme_to_siril is deliberately NOT used
-# (see module docstring).
-s.ensure_installed("ttkthemes")
-from ttkthemes import ThemedTk
+# The dark theme is built on ttk's "clam" theme, which (unlike Windows'
+# native "vista" ttk theme) actually honors custom colors. "clam" ships with
+# Tkinter itself, so no extra package is needed -- this used to install
+# ttkthemes just for its ThemedTk window class, which added nothing here
+# beyond a plain tk.Tk(). tksiril.create_tooltip is still used for hover
+# tooltips; tksiril.match_theme_to_siril is deliberately NOT used (see
+# module docstring).
 from sirilpy import tksiril
 
 # Pillow is used only to turn a frame's pixel data into something Tkinter's
@@ -745,25 +744,181 @@ PY_SCRIPT_CATALOG: dict[str, dict] = {
         "categories": ["Stretching"],
         "desc": "Interactive AutoStretch preview.",
     },
+
+    # -- Detail / local contrast --
+    "VeraLux_Revela.py": {
+        "categories": ["Sharpening"],
+        "desc": "VeraLux Revela: post-stretch local contrast and texture "
+                "enhancement (à trous wavelets), with noise-floor and star "
+                "protection.",
+    },
+
+    # -- No fixed step: offered under Misc/Other only. Descriptions come
+    # from each script's own header. Several are colour tools meant for an
+    # RGB/composite image, which phase 3's single mono filter is not --
+    # said so in the description rather than hidden, since phase 4's
+    # starmask composite IS an RGB image. --
+    "Patch_Inpainting_Tool.py": {
+        "categories": [],
+        "desc": "AstroBOH Patch Inpainting: corrects image defects "
+                "(e.g. artefacts, satellite remnants) by inpainting, and can "
+                "build a star mask after cleanup.",
+    },
+    "NarrowbandNormalization.py": {
+        "categories": [],
+        "desc": "Narrowband channel normalization (Blanshan/Cranfield "
+                "method) for combining Ha/OIII/SII. Works on a colour "
+                "composite, not a single mono filter.",
+    },
+    "Narrowband_Palette_Picker.py": {
+        "categories": [],
+        "desc": "Previews and builds narrowband palettes (SHO, HOO, ...) "
+                "from separate filter images. A composition tool, not a "
+                "per-filter step.",
+    },
+    "AstroColorMixer.py": {
+        "categories": [],
+        "desc": "Astro Color Mixer: hue-targeted colour and luminance "
+                "refinement for non-linear RGB images.",
+    },
+    "VeraLux_Vectra.py": {
+        "categories": [],
+        "desc": "VeraLux Vectra: selective colour grading (hue/chroma "
+                "shifts) for colour images, with star and background "
+                "protection.",
+    },
+    "Workflow_Companion.py": {
+        "categories": [],
+        "desc": "Drag-and-drop launcher for queuing Siril scripts and "
+                "functions. Not an image-processing step itself.",
+    },
+    "Expert.py": {
+        "categories": [],
+        "desc": "Sirilic (Siril Image Companion) Expert mode: organises "
+                "folders and builds Siril stacking scripts. Not an "
+                "image-processing step.",
+    },
+    "Wizard.py": {
+        "categories": [],
+        "desc": "Sirilic (Siril Image Companion) Wizard mode: organises "
+                "folders and builds Siril stacking scripts. Not an "
+                "image-processing step.",
+    },
 }
 
 
-def scan_available_py_scripts(siril: "s.SirilInterface", cfg: dict) -> dict[str, Path]:
-    """Finds every .py file Siril can already see (same search directories
-    as locate_tools/find_tool), regardless of whether it's in
-    PY_SCRIPT_CATALOG -- used to populate the phase 3 pipeline configurator
-    with whatever's actually installed. Returns {filename: path}, first
-    match wins if the same filename somehow exists in more than one search
-    directory. Skips zero-byte files as a stub guard, same reasoning as
-    find_tool()."""
+def _read_siril_ini_value(siril: "s.SirilInterface", group: str, key: str) -> str | None:
+    """Fallback for siril_config_list(): reads one raw value straight out of
+    Siril's own config file (config.<version>.ini in get_siril_configdir();
+    the newest one if there are several). Returns None if it can't be read."""
 
-    search_dirs = get_search_directories(siril)
+    try:
+        config_dir = Path(siril.get_siril_configdir())
+    except Exception:
+        return None
+    candidates = sorted(
+        config_dir.glob("config*.ini"), key=lambda p: p.stat().st_mtime, reverse=True,
+    )
+    for ini in candidates:
+        try:
+            in_group = False
+            for line in ini.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if stripped.startswith("[") and stripped.endswith("]"):
+                    in_group = stripped[1:-1] == group
+                elif in_group and stripped.startswith(f"{key}="):
+                    # GKeyFile escapes backslashes ("C:\\Users"); undo that.
+                    return stripped[len(key) + 1:].replace("\\\\", "\\")
+        except OSError:
+            continue
+    return None
+
+
+def siril_config_list(siril: "s.SirilInterface", group: str, key: str) -> list[str]:
+    """A Siril list-type setting (e.g. gui.script_path, gui.selected_scripts)
+    as a clean list of strings. get_siril_config() may hand back a real list
+    or one ";"-separated string depending on the Siril/sirilpy version, so
+    both are handled -- a plain string must never be list.extend()-ed, which
+    would add it one CHARACTER at a time. Falls back to reading Siril's
+    config file directly if the API call fails or returns nothing."""
+
+    value = None
+    try:
+        value = siril.get_siril_config(group, key)
+    except Exception:
+        value = None
+    if not value:
+        value = _read_siril_ini_value(siril, group, key)
+    if not value:
+        return []
+    items = value if isinstance(value, (list, tuple)) else str(value).split(";")
+    return [str(item).strip() for item in items if str(item).strip()]
+
+
+def scan_available_py_scripts(siril: "s.SirilInterface", cfg: dict) -> dict[str, Path]:
+    """The Python scripts that are actually INSTALLED in Siril -- the same
+    set Siril's own Scripts menu shows:
+
+      1. every .py in gui.selected_scripts -- the repository scripts ticked
+         in Scripts > Get Scripts; and
+      2. every .py file sitting DIRECTLY in one of the folders listed in
+         Preferences > Scripts (gui.script_path) -- not their subfolders.
+
+    This deliberately does NOT walk those folders recursively. One of them is
+    normally Siril's local copy of the whole scripts repository (every script
+    it has ever synced, ticked or not), and another is Siril's data folder,
+    which holds the Python venv (thousands of library .py files) -- a
+    recursive scan listed scripts that aren't installed at all.
+
+    Returns {filename: path}, sorted by name; the first hit wins for a
+    filename that appears twice (selected scripts first). Zero-byte files
+    are skipped as stubs, and this wizard itself is never listed. If Siril's
+    settings can't be read at all, falls back to the old recursive scan
+    (with a warning in the log) rather than showing an empty list."""
+
+    own_path = Path(__file__).resolve()
     found: dict[str, Path] = {}
-    for base in search_dirs:
-        for name, path in _scan_dir_files(base).items():
-            if name.endswith(".py") and name not in found:
-                found[name] = path
-    return found
+
+    def _add(path: Path) -> None:
+        try:
+            if (
+                path.suffix.lower() == ".py"
+                and path.name not in found
+                and path.is_file()
+                and path.stat().st_size > 0
+                and path.resolve() != own_path
+            ):
+                found[path.name] = path
+        except OSError:
+            pass
+
+    selected = siril_config_list(siril, "gui", "selected_scripts")
+    script_dirs = siril_config_list(siril, "gui", "script_path")
+
+    for raw in selected:
+        _add(Path(raw))
+    for raw in script_dirs:
+        folder = Path(raw)
+        try:
+            if folder.is_dir():
+                for path in sorted(folder.iterdir()):
+                    _add(path)
+        except OSError:
+            continue
+
+    if not selected and not script_dirs:
+        siril.log(
+            "[script scan] Couldn't read Siril's script settings -- falling "
+            "back to listing every .py file found in Siril's folders (this "
+            "may include scripts that aren't installed)."
+        )
+        for base in get_search_directories(siril):
+            for name, path in _scan_dir_files(base).items():
+                if name.endswith(".py") and name not in found and path.resolve() != own_path:
+                    found[name] = path
+
+    siril.log(f"[script scan] {len(found)} installed Python script(s) found.")
+    return dict(sorted(found.items(), key=lambda item: item[0].lower()))
 
 
 def categorize_available_scripts(available: dict[str, Path]) -> dict[str, list[str]]:
@@ -910,7 +1065,7 @@ def tool_description(name: str) -> str:
     the same checklist per step."""
 
     info = PY_SCRIPT_CATALOG.get(name) or BUILTIN_TOOL_CATALOG.get(name)
-    return info["desc"] if info else "Not in the known script catalog -- no description available."
+    return info["desc"] if info else "Installed Python script (this wizard has no description for it)."
 
 
 REGISTRATION_DIR_NAME = "1 - Registration"
@@ -943,15 +1098,15 @@ STARMASK_SUBDIR_NAME = "Starmask"
 def load_config() -> dict:
     if CONFIG_PATH.exists():
         try:
-            return json.loads(CONFIG_PATH.read_text())
-        except (json.JSONDecodeError, OSError):
+            return json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError, UnicodeDecodeError):
             pass
     return {}
 
 
 def save_config(cfg: dict) -> None:
     try:
-        CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
+        CONFIG_PATH.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
     except OSError:
         pass
 
@@ -983,6 +1138,17 @@ _WIZARD: dict = {}
 # reset -- there's exactly one _run_wizard() call per script run.
 _RUN_STATE: dict = {"main_folder": None, "completed": False}
 
+# Background Siril work (run_with_progress's worker thread) and a flag to
+# stop it. sirilpy serializes every request with its own lock, so two
+# threads can never garble each other's messages -- but closing the wizard
+# window mid-job used to let main()'s cleanup ("cd" back to the main folder)
+# slip in BETWEEN two of a running .ssf's commands, so the rest of that .ssf
+# ran from the wrong folder before the script exited. Now closing the
+# window sets _CANCEL_WORK, run_ssf stops before its next command, and
+# main() waits for _BACKGROUND_WORK["thread"] to finish before cleaning up.
+_CANCEL_WORK = threading.Event()
+_BACKGROUND_WORK: dict = {"thread": None}
+
 
 class WizardClosed(Exception):
     """Raised when the user closes the persistent wizard window itself
@@ -994,6 +1160,9 @@ class WizardClosed(Exception):
 
 def _on_wizard_window_closed() -> None:
     _WIZARD["closed"] = True
+    # Ask any background Siril job to stop after its current command (see
+    # _CANCEL_WORK above).
+    _CANCEL_WORK.set()
     # Same as any step's own Cancel/Abort button: unblock whatever
     # root.mainloop() call is currently waiting, WITHOUT tearing down the
     # window for real here -- wizard_close() does that once, at the end.
@@ -1107,7 +1276,10 @@ _WIZARD_ICON_48_B64 = (
 
 # Shown in the footer bar of the persistent wizard window.
 WIZARD_AUTHOR = "CottonKendy"
-WIZARD_VERSION = "Version 0.1a"
+WIZARD_VERSION = "Version 0.1b"
+# Checked at startup via Siril's "requires" command (see main()). Python
+# scripting and sirilpy first shipped with Siril 1.4.0.
+MIN_SIRIL_VERSION = "1.4.0"
 
 # Default size for the persistent wizard window. Set once, right after
 # creation below -- without an explicit size, Tk auto-fits the window to
@@ -1126,7 +1298,7 @@ def _ensure_wizard() -> dict:
     if _WIZARD.get("root") is not None:
         return _WIZARD
 
-    root = ThemedTk()
+    root = tk.Tk()
     root.title("Siril Multi-Filter Wizard")
     root.geometry(f"{WIZARD_DEFAULT_WIDTH}x{WIZARD_DEFAULT_HEIGHT}")
     root.minsize(640, 480)
@@ -1492,6 +1664,7 @@ def run_with_progress(
             outcome["done"] = True
 
     thread = threading.Thread(target=_worker, daemon=True)
+    _BACKGROUND_WORK["thread"] = thread
     thread.start()
 
     def _tick():
@@ -2103,6 +2276,7 @@ def _describe_step_choice(step: dict) -> str:
 
 def _confirm_reuse_phase3_choices(
     siril: "s.SirilInterface", steps: list[dict], label_prefix: str = "phase 3",
+    dropped: list[tuple[str, str]] | None = None,
 ) -> bool:
     """Shown only when a previous run's pipeline configuration was found for
     the exact same step set (same fixed steps, same Misc/Other count) --
@@ -2111,8 +2285,10 @@ def _confirm_reuse_phase3_choices(
     screen entirely) or step through every screen again to review/change
     it. label_prefix lets this same screen also serve the phase 4 starmask
     pipeline ("this dataset's starmask pipeline...") without a separate
-    near-duplicate function. Returns True for "reuse", False for
-    "review"."""
+    near-duplicate function. dropped lists (step label, script name) pairs
+    that were saved but are no longer installed, so they've been removed
+    from the setup -- shown as a warning so a now-empty step isn't a
+    surprise. Returns True for "reuse", False for "review"."""
 
     root = _new_root(siril, f"Reuse previous {label_prefix} setup?")
     _header(root, "Use your previous pipeline setup?")
@@ -2124,6 +2300,14 @@ def _confirm_reuse_phase3_choices(
         "Misc/Other count) was already set up in a previous run:",
         pady=(0, 10),
     )
+    if dropped:
+        _wrapping_label(
+            card,
+            "No longer installed, so removed from this setup: "
+            + "; ".join(f"{name} ({label})" for label, name in dropped)
+            + ". Choose \"Review each step\" to pick a replacement.",
+            style="Warning.TLabel", pady=(0, 10),
+        )
 
     # Scrollable rather than a plain packed column -- with enough
     # Misc/Other steps in the mix this list can run long enough to grow
@@ -2225,12 +2409,11 @@ def configure_phase3_steps(
     every step's picks are already known -- the five fixed steps offer
     both Siril's own built-in tools (BUILTIN_TOOL_CATALOG) mapped to that
     category and installed scripts PY_SCRIPT_CATALOG maps to it, while
-    Misc/Other steps offer every installed PY_SCRIPT_CATALOG script (any
-    category, not just one) and every built-in tool, plus their own
-    editable filename code -- a script Siril has on disk but that isn't in
-    PY_SCRIPT_CATALOG at all (plate-solving, cataloging, and other
-    non-image-processing tools Siril's repository also syncs) is never
-    offered, in any step. Returns the
+    Misc/Other steps offer EVERY installed script (in the catalog or not --
+    "installed" meaning what Siril's own Scripts menu shows, see
+    scan_available_py_scripts) and every built-in tool, plus their own
+    editable filename code. A saved script that's no longer installed is
+    dropped from a restored pipeline. Returns the
     final ordered list of {"id", "label", "category", "code",
     "scripts": [...]} dicts (category is None for a Misc/Other step); also
     saved into cfg["phase3_steps"] so it's remembered next run (only reused
@@ -2260,14 +2443,22 @@ def configure_phase3_steps(
     restored_from_previous = bool(saved) and (
         {s["id"] for s in saved} == {s["id"] for s in steps}
     )
+    dropped: list[tuple[str, str]] = []
     if restored_from_previous:
         by_id = {s["id"]: s for s in steps}
         steps = [by_id[saved_step["id"]] for saved_step in saved]
         for step, saved_step in zip(steps, saved):
-            step["scripts"] = [
-                n for n in saved_step.get("scripts", [])
-                if n in available or n in BUILTIN_TOOL_CATALOG
-            ]
+            step["scripts"] = []
+            for n in saved_step.get("scripts", []):
+                if n in available or n in BUILTIN_TOOL_CATALOG:
+                    step["scripts"].append(n)
+                else:
+                    dropped.append((step["label"], n))
+                    siril.log(
+                        f"[{label_prefix} setup] '{n}' (saved for "
+                        f"{step['label']}) is no longer installed -- removed "
+                        "from the reused setup."
+                    )
             # Fixed steps keep their category code always; only a
             # Misc/Other step's code is user-editable and worth restoring.
             if step["category"] is None:
@@ -2276,7 +2467,7 @@ def configure_phase3_steps(
                     step["code"] = saved_code[:6]
 
     if restored_from_previous and any(step["scripts"] for step in steps):
-        if _confirm_reuse_phase3_choices(siril, steps, label_prefix=label_prefix):
+        if _confirm_reuse_phase3_choices(siril, steps, label_prefix=label_prefix, dropped=dropped):
             cfg[config_key] = steps
             save_config(cfg)
             return steps
@@ -2348,21 +2539,13 @@ def _choose_scripts_for_step(
         script_names = by_category.get(step["category"], [])
         builtin_names = builtin_by_category.get(step["category"], [])
     else:
-        # Misc/Other -- every installed script AND every built-in tool
-        # that's actually relevant to image pre-processing, not tied to
-        # one specific category. Siril's script directories hold every
-        # script its repository has ever synced (every category: Utility,
-        # Sequence pre-processing, Astrometry, etc. -- not just image
-        # processing), regardless of that script's "Sel" checkbox in
-        # Preferences -> Scripts, so scanning the filesystem for "*.py"
-        # picks up plenty of unrelated tools too (comet finders, catalog
-        # fetchers, autofocus helpers...). Restricting this to
-        # PY_SCRIPT_CATALOG -- the researched set of actual pre-processing
-        # scripts -- is what keeps this list relevant; a script that isn't
-        # in the catalog yet won't show up here even if it's genuinely
-        # useful, but that's a much better default than showing everything
-        # Siril has ever downloaded.
-        script_names = sorted(name for name in available if name in PY_SCRIPT_CATALOG)
+        # Misc/Other -- EVERY installed script (catalog or not) plus every
+        # built-in tool, not tied to one category. `available` is already
+        # limited to what Siril itself counts as installed (see
+        # scan_available_py_scripts), so there's no need to filter it down
+        # to PY_SCRIPT_CATALOG here -- doing that hid real installed scripts
+        # the catalog simply didn't know about yet.
+        script_names = sorted(available, key=str.lower)
         builtin_names = sorted(BUILTIN_TOOL_CATALOG)
 
     NONE_VALUE = "__none__"
@@ -2672,6 +2855,15 @@ def run_pipeline_setup_and_tool_check(
             wizard_mark_done(tools_step_id)
         return True
 
+    # Launch exactly the installed copy that was listed (the one Siril's own
+    # Scripts menu runs) -- not some other same-named file a recursive
+    # search might hit first, e.g. an un-ticked copy elsewhere in the
+    # repository folder, or a stale remembered path from an older run.
+    remembered = cfg.setdefault("tool_paths", {})
+    for name in chosen_scripts:
+        if name in available:
+            remembered[name] = str(available[name])
+
     py_tools = locate_tools(siril, cfg, kinds=("py",), py_names=chosen_scripts)
     if not show_tool_check_notice(
         siril, cfg, py_tools, kinds=("py",), title=tools_notice_title,
@@ -2843,14 +3035,7 @@ def get_search_directories(siril: "s.SirilInterface") -> list[Path]:
     if _SEARCH_DIRS_CACHE is not None:
         return _SEARCH_DIRS_CACHE
 
-    raw_dirs: list[str] = []
-
-    try:
-        configured = siril.get_siril_config("gui", "script_path")
-        if configured:
-            raw_dirs.extend(configured)
-    except Exception:
-        pass
+    raw_dirs: list[str] = list(siril_config_list(siril, "gui", "script_path"))
 
     for getter_name in ("get_siril_userdatadir", "get_siril_systemdatadir"):
         try:
@@ -3129,6 +3314,21 @@ def siril_quote(value: str) -> str:
     return value
 
 
+_SSF_TOKEN_RE = re.compile(r'(?:[^\s"]+|"[^"]*")+')
+
+
+def split_ssf_line(line: str) -> list[str]:
+    """Splits one .ssf line into arguments the way Siril's own parser does:
+    on whitespace, except inside double quotes, with the quotes removed
+    (siril_quote re-adds them where needed). Unlike shlex.split(), a
+    backslash is NOT an escape character -- shlex silently strips it,
+    mangling any unquoted Windows path (-dark=D:\\Masters\\dark.fit ->
+    -dark=D:Mastersdark.fit). A quote can sit mid-token, e.g.
+    -dark="D:\\a b\\c.fit" stays one argument."""
+
+    return [token.replace('"', "") for token in _SSF_TOKEN_RE.findall(line)]
+
+
 def run_ssf(
     siril: "s.SirilInterface", ssf_path: Path,
     on_line: Callable[[str], None] | None = None,
@@ -3141,21 +3341,59 @@ def run_ssf(
     back out (only update_progress()/reset_progress(), for a script to
     report ITS OWN progress, not to read Siril's), so run_with_progress
     uses this to show the actual command currently executing as live
-    status text instead, as the nearest equivalent."""
+    status text instead, as the nearest equivalent. The same line is also
+    pushed to Siril's own progress bar (update_progress) before it runs --
+    Siril's commands take that bar over with their own progress while they
+    execute, so between commands it shows where the .ssf has got to.
 
-    for raw_line in ssf_path.read_text().splitlines():
-        line = raw_line.strip()
-        if not line or line.startswith("#"):
-            continue
-        # shlex.split() strips the quotes from any quoted argument in the
-        # .ssf line (e.g. a path with spaces) -- re-quote anything that
-        # needs it before replaying it through siril.cmd().
-        parts = shlex.split(line)
-        cmd, args = parts[0], [siril_quote(a) for a in parts[1:]]
-        siril.log(f"  > {line}")
-        if on_line:
-            on_line(line)
-        siril.cmd(cmd, *args)
+    If a command fails, the error is re-raised as a RuntimeError naming the
+    .ssf file, the line number, the command, and Siril's own reason (from
+    CommandError.status_code via command_error_message), with the original
+    exception chained as __cause__."""
+
+    # utf-8 explicitly: Windows' default code page would misread non-ASCII
+    # characters (e.g. in comments); errors="replace" keeps one odd byte
+    # from aborting the whole run.
+    lines = ssf_path.read_text(encoding="utf-8", errors="replace").splitlines()
+    commands = [
+        (lineno, raw.strip()) for lineno, raw in enumerate(lines, start=1)
+        if raw.strip() and not raw.strip().startswith("#")
+    ]
+    total = len(commands)
+    try:
+        for index, (lineno, line) in enumerate(commands):
+            if _CANCEL_WORK.is_set():
+                # The wizard window was closed: stop between commands, never
+                # mid-command, so main()'s cleanup can't run in between.
+                siril.log(f"  [stopped] {ssf_path.name}: wizard closed before line {lineno}.")
+                raise WizardClosed()
+            parts = split_ssf_line(line)
+            cmd, args = parts[0], [siril_quote(a) for a in parts[1:]]
+            siril.log(f"  > {line}")
+            if on_line:
+                on_line(line)
+            try:
+                siril.update_progress(f"{ssf_path.name} [{index + 1}/{total}]: {cmd}", index / max(total, 1))
+            except Exception:
+                pass  # cosmetic only -- never let the progress bar stop a run
+            try:
+                siril.cmd(cmd, *args)
+            except Exception as e:
+                status = getattr(e, "status_code", None)
+                reason = str(e)
+                if status is not None:
+                    try:
+                        reason = siril.command_error_message(status) or reason
+                    except Exception:
+                        pass
+                raise RuntimeError(
+                    f"{ssf_path.name} line {lineno} failed: \"{line}\" -- {reason}"
+                ) from e
+    finally:
+        try:
+            siril.reset_progress()
+        except Exception:
+            pass
 
 
 def find_result_file(filter_dir: Path) -> Path | None:
@@ -3411,6 +3649,19 @@ def filters_by_initials(
     return by_initials
 
 
+def safe_sequence_basename(name: str) -> str:
+    """Turns a user-typed sequence name into one that's safe for Siril:
+    every run of characters other than letters, digits, '-' and '_' becomes
+    a single '_' (e.g. "NGC 6888 V2" -> "NGC_6888_V2"), and leading or
+    trailing '_' are trimmed. A space would otherwise split the name into
+    several arguments for convert/register/load_seq/seqcrop ("Unknown
+    parameter 6888"). Characters like '.', '[' or ']' would also break the
+    filename globs in clean_previous_sequence_artifacts/move_sequence_files.
+    Returns "" if nothing usable is left."""
+
+    return re.sub(r"[^A-Za-z0-9_-]+", "_", name.strip()).strip("_")
+
+
 def clean_previous_sequence_artifacts(process_dir: Path, basename: str) -> list[str]:
     """Checkpoint helper for phase 2: if a previous, aborted run already
     used this sequence name, its leftover generated files (never the
@@ -3564,6 +3815,22 @@ def convert_and_register(
     if not basename:
         siril.log("Sequence naming cancelled -- aborting phase 2.")
         return None
+    safe_name = safe_sequence_basename(basename)
+    if not safe_name:
+        show_message(
+            siril, "Invalid sequence name",
+            f"\"{basename}\" has no usable characters for a sequence name -- "
+            "use letters, digits, '-' or '_'.",
+            kind="error",
+        )
+        return None
+    if safe_name != basename:
+        siril.log(
+            f"[phase 2] Sequence name '{basename}' -> '{safe_name}' (Siril "
+            "splits command arguments on spaces, so only letters, digits, "
+            "'-' and '_' are kept)."
+        )
+    basename = safe_name
     cfg["last_sequence_basename"] = basename
     save_config(cfg)
 
@@ -4736,7 +5003,23 @@ def _post_close_to_window(hwnd: int) -> bool:
         return False
 
 
-def try_close_launched_window(tool_name: str, tracked_hwnd: int | None) -> bool:
+def _is_window_open(hwnd: int) -> bool:
+    """True while hwnd is still an existing window (visible or not -- a
+    script may hide its window briefly, e.g. while a progress popup is up,
+    and that must not count as "closed"). Windows-only; returns False on
+    any other OS or on any API error."""
+
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+
+        return bool(ctypes.windll.user32.IsWindow(hwnd))
+    except Exception:
+        return False
+
+
+def try_close_launched_window(tool_name: str, tracked_hwnd: int | None) -> list[int]:
     """Best-effort: asks Windows to close the launched script's window, so
     clicking Done can close it automatically instead of asking the user to
     do it by hand -- this wizard has no real handle back to a script it
@@ -4758,28 +5041,27 @@ def try_close_launched_window(tool_name: str, tracked_hwnd: int | None) -> bool:
        - v1.1.4") that doesn't line up with the script's filename at all,
        which is exactly why step 1 exists.
 
-    Windows-only throughout; returns False immediately on any other OS,
-    or if neither approach finds a window, so callers fall back to asking
-    the user to close it by hand. Returns True if a window was found and
-    sent the close request (not a guarantee it actually closed -- the
-    caller still waits and confirms via launch_status)."""
+    Windows-only throughout. Returns the handles a close request was sent
+    to (empty -- falsy -- on any other OS, or if neither approach finds a
+    window, so callers fall back to asking the user to close it by hand).
+    A close request is not a guarantee the window actually closed -- the
+    caller still waits and confirms, by checking those handles with
+    _is_window_open (and launch_status)."""
 
     if not sys.platform.startswith("win"):
-        return False
+        return []
 
     if tracked_hwnd is not None and _post_close_to_window(tracked_hwnd):
-        return True
+        return [tracked_hwnd]
 
     needle = tool_name.strip().lower()
     if not needle:
-        return False
+        return []
     found = [
         hwnd for hwnd, title in _enum_visible_non_wizard_windows().items()
         if needle in title.lower()
     ]
-    for hwnd in found:
-        _post_close_to_window(hwnd)
-    return bool(found)
+    return [hwnd for hwnd in found if _post_close_to_window(hwnd)]
 
 
 def run_step_checkpoint(
@@ -4789,12 +5071,14 @@ def run_step_checkpoint(
 ) -> str:
     """The "working on this step" window for one tool run within phase 3.
     This wizard never guesses parameters or auto-applies anything -- for a
-    Python script it launches it via Siril's own "pyscript" command ON A
-    BACKGROUND THREAD (that call turns out to BLOCK until the launched
-    script's own window is closed, confirmed by it visibly freezing this
-    window if called directly on the main thread -- a background thread
-    keeps this checkpoint window itself responsive and visible the whole
-    time the script is open, exactly when you need to see it); for a Siril
+    Python script it launches it via Siril's own "pyscript -async" command,
+    which returns immediately so this checkpoint window stays responsive
+    the whole time the script is open (plain "pyscript" BLOCKS until the
+    launched script exits; it's kept only as a fallback, run on a
+    background thread, if -async fails). With -async, Siril no longer
+    reports when the script closes, so on Windows that's detected by
+    watching the script's own window (see _watch_window inside); elsewhere
+    the user just clicks Done when finished; for a Siril
     built-in tool, a handful (see BUILTIN_TOOL_CATALOG's "dialog" entries)
     can be opened the same way you'd click them in Siril's own Image
     Processing menu, via sirilpy's SirilInterface.open_dialog()/DialogID --
@@ -4900,25 +5184,31 @@ def run_step_checkpoint(
     else:
         path = tool_paths.get(tool_name)
         if path:
-            # "Launching ..." only describes the instant before the
-            # script's own window actually appears -- siril.cmd("pyscript",
-            # ...) opens it almost immediately and then BLOCKS until that
-            # window is closed, so for the entire time you're actually
-            # using the script, this text was stuck saying "Launching",
-            # which read as if it hadn't opened yet even while its window
-            # was sitting right there open. On Windows this is solved
-            # properly instead: start with an "Opening ..." status, then
-            # flip it to "is open and ready" only once _watch_for_new_window
-            # (below) actually detects the script's window appearing --
-            # rather than just assuming it's already open the instant this
-            # label is drawn, which could show up before the script (or a
-            # slow-loading model inside it) has actually finished opening
-            # its window. Platforms without that window-detection (non-
-            # Windows) fall back to the old "assume it's open" wording
-            # immediately, same as before. launch_status["note"] is also
-            # what flips this text again once the window actually closes.
+            # HOW THE SCRIPT IS LAUNCHED: "pyscript -async", which hands the
+            # script to Siril and returns straight away instead of blocking
+            # until the script exits. That means nothing here waits on a
+            # Siril call while the script is open -- but it also means
+            # Siril no longer says when the script has closed. On Windows
+            # that signal comes from the script's own window instead:
+            # _watch_window (below) finds the window that appears right
+            # after launch, then watches it until it's gone. Elsewhere
+            # there's no such signal, so the user just clicks Done when
+            # finished (launch_status["can_track"] stays False and on_done
+            # words its prompt accordingly).
+            #
+            # FALLBACK: if "pyscript -async" itself fails (e.g. a Siril
+            # build that doesn't support -async), this falls back to the
+            # old blocking launch on a background thread, where "done"
+            # flips when siril.cmd("pyscript", ...) returns.
+            #
+            # STATUS TEXT: start with "Opening ..." on Windows and flip it to
+            # "is open and ready" only once the window is actually detected
+            # (a slow model load can delay it); other platforms show the
+            # "ready" wording immediately. launch_status["note"] also flips
+            # again once the window closes.
             watches_for_window = sys.platform.startswith("win")
             ready_note = f"\"{tool_name}\" is open and ready for you -- go ahead and do your editing there."
+            closed_note = f"Nice, \"{tool_name}\" is closed. Ready to move on whenever you are."
             launch_note = f"Opening \"{tool_name}\" ..." if watches_for_window else ready_note
 
             # window_track["hwnd"] lets try_close_launched_window() (see
@@ -4927,19 +5217,22 @@ def run_step_checkpoint(
             # (a script's window title often doesn't match its filename at
             # all, e.g. "AberrationRemover.py" opening a window titled
             # "Aberrations Remover - v1.1.4"). Instead: snapshot every
-            # visible window right before launching, then have a
-            # background thread watch for whichever NEW window shows up
-            # right after -- that's almost certainly this script's own
-            # window, whatever it happens to be titled. That same
-            # detection now also drives the "Opening .../is open" status
-            # switch above.
-            window_track: dict = {"hwnd": None}
+            # visible window right before launching, then watch for
+            # whichever NEW window shows up right after -- that's almost
+            # certainly this script's own window, whatever it's titled.
+            # window_track["closing"] holds whatever handles on_done asked
+            # to close, so the wait can check those too.
+            window_track: dict = {"hwnd": None, "closing": []}
             windows_before = _enum_visible_non_wizard_windows()
 
-            def _launch():
+            def _find_new_window() -> int | None:
+                new_hwnds = set(_enum_visible_non_wizard_windows()) - set(windows_before)
+                return next(iter(new_hwnds), None)
+
+            def _launch_blocking():
                 try:
                     siril.cmd("pyscript", siril_quote(Path(path)))
-                    launch_status["note"] = f"Nice, \"{tool_name}\" is closed. Ready to move on whenever you are."
+                    launch_status["note"] = closed_note
                 except Exception as e:
                     launch_status["note"] = (
                         f"Hmm, \"{tool_name}\" didn't launch on its own ({e}) -- "
@@ -4948,7 +5241,7 @@ def run_step_checkpoint(
                 finally:
                     launch_status["done"] = True
 
-            def _watch_for_new_window():
+            def _watch_window(async_mode: bool):
                 import time
                 # The script's window normally appears almost immediately,
                 # but give it a few seconds (e.g. a slow model load) before
@@ -4957,10 +5250,9 @@ def run_step_checkpoint(
                 for _ in range(50):  # ~10s at 200ms
                     if launch_status.get("done"):
                         return
-                    after = _enum_visible_non_wizard_windows()
-                    new_hwnds = set(after) - set(windows_before)
-                    if new_hwnds:
-                        window_track["hwnd"] = next(iter(new_hwnds))
+                    hwnd = _find_new_window()
+                    if hwnd is not None:
+                        window_track["hwnd"] = hwnd
                         break
                     time.sleep(0.2)
                 # Found the window (or gave up waiting) -- either way, flip
@@ -4968,12 +5260,46 @@ def run_step_checkpoint(
                 # unless the script already closed in the meantime (done).
                 if not launch_status.get("done") and not launch_status.get("note"):
                     launch_status["note"] = ready_note
+                if not async_mode or window_track["hwnd"] is None:
+                    # Blocking mode: _launch_blocking reports the close.
+                    # Async with no window found: nothing to watch.
+                    return
 
-            threading.Thread(target=_launch, daemon=True).start()
+                launch_status["can_track"] = True
+                while not launch_status.get("done"):
+                    if not _is_window_open(window_track["hwnd"]):
+                        # Some scripts show a splash/loading window first
+                        # and then their real one -- if another new window
+                        # is still up, track that instead of calling it
+                        # closed.
+                        replacement = _find_new_window()
+                        if replacement is not None and _is_window_open(replacement):
+                            window_track["hwnd"] = replacement
+                            continue
+                        launch_status["note"] = closed_note
+                        launch_status["done"] = True
+                        return
+                    time.sleep(0.25)
+
+            launched_async = False
+            try:
+                siril.cmd("pyscript", "-async", siril_quote(Path(path)))
+                launched_async = True
+            except Exception as e:
+                siril.log(
+                    f"[{phase_label}] \"pyscript -async\" failed for \"{tool_name}\" "
+                    f"({e}) -- falling back to the blocking launch."
+                )
+
+            if launched_async:
+                siril.log(f"[{phase_label}] Launched \"{tool_name}\" (pyscript -async).")
+            else:
+                launch_status["can_track"] = True  # _launch_blocking reports the close
+                threading.Thread(target=_launch_blocking, daemon=True).start()
             if watches_for_window:
-                threading.Thread(target=_watch_for_new_window, daemon=True).start()
+                threading.Thread(target=_watch_window, args=(launched_async,), daemon=True).start()
         else:
-            window_track = {"hwnd": None}
+            window_track = {"hwnd": None, "closing": []}
             launch_note = f"Just open \"{tool_name}\" yourself from Siril's Scripts menu -- couldn't find it on disk to launch it for you."
 
     root = _new_root(siril, f"{phase_label} -- {filter_name}: {step_label}")
@@ -5061,14 +5387,22 @@ def run_step_checkpoint(
         outcome["result"] = result
         root.destroy()
 
+    def _closing_windows_gone() -> bool:
+        # True once every window on_done asked to close no longer exists.
+        # Covers the title-substring fallback, whose windows _watch_window
+        # isn't tracking.
+        closing = window_track.get("closing") or []
+        return bool(closing) and not any(_is_window_open(h) for h in closing)
+
     def _wait_for_script_to_close(attempts_left: int) -> None:
         # Polls the same launch_status the label already watches (see
-        # _poll_launch_status above) -- "done" only flips True once
-        # siril.cmd("pyscript", ...) actually returns, i.e. the window is
-        # really closed, not just asked to close.
+        # _poll_launch_status above) -- "done" only flips True once the
+        # script is really closed (its tracked window gone, or, in the
+        # blocking fallback, siril.cmd("pyscript", ...) returned), not just
+        # asked to close.
         if not root.winfo_exists():
             return
-        if launch_status.get("done"):
+        if launch_status.get("done") or _closing_windows_gone():
             finish("done")
             return
         if attempts_left <= 0:
@@ -5098,20 +5432,36 @@ def run_step_checkpoint(
         # finds a window (or this isn't Windows), falls back to nudging the
         # user to close it themselves, same as before.
         if is_launched_script and not launch_status.get("done"):
-            if try_close_launched_window(tool_name, window_track.get("hwnd")):
+            closing = try_close_launched_window(tool_name, window_track.get("hwnd"))
+            if closing:
+                window_track["closing"] = closing
                 note = f"Closing \"{tool_name}\" ..."
                 launch_status["note"] = note
                 if launch_label.winfo_exists():
                     launch_label.configure(text=note + category_reminder)
                 _wait_for_script_to_close(attempts_left=40)  # ~6s at 150ms
                 return
+            if launch_status.get("can_track"):
+                question = (
+                    f"\"{tool_name}\" doesn't seem to have been closed yet, "
+                    "and this wizard couldn't find its window to close it for "
+                    "you. It's best to close it yourself first, so Siril "
+                    "isn't handling two commands at once. Continue anyway?"
+                )
+            else:
+                # Launched with "pyscript -async" and no window could be
+                # tracked (e.g. not on Windows): there's no way to know
+                # whether it's still open, so ask rather than claim it is.
+                question = (
+                    f"This wizard can't tell whether \"{tool_name}\" is still "
+                    "open. If it is, close it first so Siril isn't handling "
+                    "two commands at once. Continue?"
+                )
             proceed = ask_yes_no(
-                siril, f"\"{tool_name}\" still looks open",
-                f"\"{tool_name}\" doesn't seem to have been closed yet, "
-                "and this wizard couldn't find its window to close it for "
-                "you. It's best to close it yourself first, so Siril "
-                "isn't handling two commands at once. Continue anyway?",
-                yes_text="Continue anyway", no_text="Go back",
+                siril, f"Is \"{tool_name}\" closed?" if not launch_status.get("can_track")
+                else f"\"{tool_name}\" still looks open",
+                question,
+                yes_text="Continue", no_text="Go back",
             )
             if not proceed:
                 return
@@ -6995,6 +7345,40 @@ def main() -> None:
         print(f"Could not connect to Siril: {e}")
         sys.exit(1)
 
+    # Fail fast, with a clear message, on a Siril too old for this wizard --
+    # rather than a confusing crash partway through a run. "requires" is an
+    # ordinary Siril command and raises CommandError when the check fails.
+    try:
+        siril.cmd("requires", MIN_SIRIL_VERSION)
+    except Exception as e:
+        msg = (
+            f"This wizard needs Siril {MIN_SIRIL_VERSION} or newer. "
+            f"Please update Siril and run it again. ({e})"
+        )
+        siril.log(msg)
+        try:
+            siril.error_messagebox(msg, True)
+        except Exception:
+            pass
+        return
+
+    # Say once, up front, which optional sirilpy features this install has,
+    # so a phase 3 tool that never auto-opens (or a display left in Linear
+    # mode) is explained in the log instead of silently missing.
+    siril.log(f"[startup] sirilpy {getattr(s, '__version__', 'version unknown')}")
+    if DialogID is None or not hasattr(siril, "open_dialog"):
+        siril.log(
+            "[startup] This sirilpy has no open_dialog()/DialogID (needs "
+            "sirilpy 1.0.20+) -- built-in tools will have to be opened by hand "
+            "in phase 3."
+        )
+    if STFType is None or not hasattr(siril, "set_siril_stf"):
+        siril.log(
+            "[startup] This sirilpy has no set_siril_stf()/STFType -- phase 3 "
+            "will leave Siril's display mode as-is instead of switching to "
+            "AutoStretch."
+        )
+
     try:
         _run_wizard(siril)
     except WizardClosed:
@@ -7006,6 +7390,19 @@ def main() -> None:
         # make sure the wizard window actually closes rather than lingering
         # on screen after the script itself has finished.
         wizard_close()
+
+        # If background Siril work is still going (the window was closed
+        # mid-job), it stops after its current command (_CANCEL_WORK) --
+        # wait for that before the cleanup below sends Siril anything, so
+        # nothing runs in between that job's commands.
+        _CANCEL_WORK.set()
+        worker = _BACKGROUND_WORK.get("thread")
+        if worker is not None and worker.is_alive():
+            siril.log(
+                "[cleanup] Waiting for the Siril command that was running to "
+                "finish before cleaning up ..."
+            )
+            worker.join()
 
         # If this run ended anywhere short of its own real completion (an
         # abort mid-phase, the wizard window closed, an unhandled error),
